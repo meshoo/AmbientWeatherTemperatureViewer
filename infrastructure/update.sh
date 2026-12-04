@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 # ClaudeAWGraphs — Update script (run on the GCP VM)
-# Usage: cd ~/ClaudeAWGraphs && ./infrastructure/update.sh
+# Usage: run from the repo checkout on the VM: ./infrastructure/update.sh
 # ============================================================
 set -euo pipefail
 
