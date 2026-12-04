@@ -1,6 +1,5 @@
 'use strict';
 
-const AmbientWeatherApi = require('ambient-weather-api');
 const q = require('../db/queries');
 
 // AW returns up to 288 records per call (5-min intervals = exactly 24 hours)
@@ -9,6 +8,10 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 // Conservative rate limit: 1500ms minimum between API calls
 const MIN_CALL_INTERVAL_MS = 1500;
+
+const AW_DEVICES_URL = 'https://api.ambientweather.net/v1/devices/';
+const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_429_RETRIES = 4;
 
 class AmbientWeatherCollector {
     constructor(db) {
@@ -23,7 +26,7 @@ class AmbientWeatherCollector {
             this._mock = new MockApi();
             console.log('[aw] Using mock data');
         } else {
-            this._api = new AmbientWeatherApi({
+            this._api = new AmbientWeatherRest({
                 apiKey: process.env.AW_API_KEY,
                 applicationKey: process.env.AW_APP_KEY,
             });
@@ -172,10 +175,56 @@ class AmbientWeatherCollector {
 }
 
 /**
- * One-line description of a request-promise error. Its .message is just
- * String(cause), so a network failure logs as a bare "AggregateError"; the
- * useful detail (ETIMEDOUT, ECONNREFUSED, ENOTFOUND, per address) is on
- * .cause, and HTTP failures carry .statusCode.
+ * Minimal Ambient Weather REST client (GET /v1/devices/:mac), using Node's
+ * built-in fetch. Replaces the unmaintained ambient-weather-api package,
+ * whose request and socket.io-client dependencies carry advisories with no
+ * fix. Same URL and query format as that package; the realtime socket API
+ * was never used here.
+ */
+class AmbientWeatherRest {
+    constructor({ apiKey, applicationKey }) {
+        if (!apiKey) throw new Error('AW_API_KEY environment variable is required');
+        if (!applicationKey) throw new Error('AW_APP_KEY environment variable is required');
+        this._apiKey = apiKey;
+        this._applicationKey = applicationKey;
+    }
+
+    async deviceData(macAddress, params = {}) {
+        if (!macAddress) throw new Error('deviceData needs a MAC address');
+        const query = new URLSearchParams({ apiKey: this._apiKey, applicationKey: this._applicationKey });
+        for (const [k, v] of Object.entries(params)) {
+            if (v !== undefined && v !== null) query.set(k, String(v));
+        }
+        // The MAC goes in unencoded (colons included), as the old client sent it.
+        const url = `${AW_DEVICES_URL}${macAddress}?${query}`;
+
+        for (let attempt = 1; ; attempt++) {
+            const res = await fetch(url, {
+                headers: { Accept: 'application/json' },
+                signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+            });
+            if (res.ok) return res.json();
+
+            const body = await res.text().catch(() => '');
+            // Rate limited (AW allows ~1 call/s per key): back off and retry.
+            if (res.status === 429 && attempt < MAX_429_RETRIES) {
+                await sleep(1100 * attempt);
+                continue;
+            }
+            const err = new Error(`HTTP ${res.status}`);
+            err.statusCode = res.status;
+            err.error = body;
+            throw err;
+        }
+    }
+}
+
+/**
+ * One-line description of a fetch error, never including the URL (it holds
+ * the API keys). HTTP failures carry .statusCode and .error (the body). For
+ * network failures fetch throws "fetch failed" with the useful detail on
+ * .cause: an AggregateError of per-address attempts, or one error with
+ * .code (ETIMEDOUT, ECONNREFUSED, ENOTFOUND, EAI_AGAIN) and .hostname.
  */
 function describeError(err) {
     if (err.statusCode) {
@@ -183,12 +232,16 @@ function describeError(err) {
         return `HTTP ${err.statusCode} ${body.slice(0, 200)}`;
     }
 
+    // AbortSignal.timeout() rejects with a DOMException whose numeric .code
+    // (23) would otherwise be printed as the cause.
+    if (err.name === 'TimeoutError') return `timeout after ${REQUEST_TIMEOUT_MS / 1000}s`;
+
     const cause = err.cause || err;
     const attempts = Array.isArray(cause.errors) && cause.errors.length ? cause.errors : [cause];
     const parts = attempts.map(e => {
         const host = e.address || e.hostname;
         const where = host ? ` ${host}${e.port ? ':' + e.port : ''}` : '';
-        return e.code ? `${e.code}${where}` : `${e.name || 'Error'}${where}: ${e.message}`;
+        return typeof e.code === 'string' ? `${e.code}${where}` : `${e.name || 'Error'}${where}: ${e.message}`;
     });
     return [...new Set(parts)].join(', ');
 }
