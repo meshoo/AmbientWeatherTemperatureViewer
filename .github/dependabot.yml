@@ -1,0 +1,16 @@
+# Weekly npm update PRs. Merged changes go live on the VM at the next
+# Sunday patch window (the post-patch step pulls and rebuilds), so PRs
+# open on Friday to leave the weekend to review them.
+# The Docker base image is a floating tag (node:24-alpine) that the weekly
+# rebuild re-pulls, so it isn't tracked here; Node majors are bumped by hand.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: friday
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
