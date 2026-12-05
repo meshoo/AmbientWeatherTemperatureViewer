@@ -14,6 +14,13 @@ let _collector = null;
 let _lastPollAt = null;
 let _lastPruneAt = null;
 
+// node-cron 4 skips a tick that fires more than missedExecutionTolerance late
+// (default 1 s) instead of running it late, as v3 did. On the shared-core
+// e2-micro a busy moment (the Sunday container rebuild) delays ticks by
+// seconds, which silently dropped a poll on 2026-12-05. Allow 2 min: still
+// well under the 5-min interval, so ticks can't pile up.
+const CRON_OPTIONS = { missedExecutionTolerance: 2 * 60 * 1000 };
+
 function start(db) {
     _collector = new AmbientWeatherCollector(db);
 
@@ -21,7 +28,7 @@ function start(db) {
     cron.schedule('*/5 * * * *', async () => {
         await _collector.pollLatest();
         _lastPollAt = Date.now();
-    });
+    }, { ...CRON_OPTIONS, name: 'aw-poll' });
 
     // ── Weekly prune: Sundays at 03:00 ───────────────────────────────────────
     cron.schedule('0 3 * * 0', () => {
@@ -29,7 +36,7 @@ function start(db) {
         const result = q.pruneOldReadings(db, RETENTION_DAYS);
         _lastPruneAt = Date.now();
         console.log(`[collector] Prune complete: ${result.deletedReadings} readings removed`);
-    });
+    }, { ...CRON_OPTIONS, name: 'weekly-prune' });
 
     // ── Startup: poll immediately, then kick off backfill ────────────────────
     setImmediate(async () => {
